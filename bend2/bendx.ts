@@ -347,7 +347,7 @@ const lower_style = (calls: StyleCall[], src: string, at: number): string => {
   return `Ui.Style{${values.fontSize}, ${values.color}, ${values.pad}, ${values.gap}, ${values.bg}}`;
 };
 
-const UI_TAGS = new Set(["Rect", "Label"]);
+const UI_TAGS = new Set(["Rect", "Row", "Label"]);
 
 // One printed line per call, each carrying the source offset it came from: that
 // is the whole line map, and it is enough for every diagnostic the checker
@@ -494,6 +494,26 @@ class Emit {
           ? lower_style(style.value.style, this.src, style.at)
           : "Ui.blank()";
       this.put(`, ${label_style}, ${this.expr(id)}}`, node.at);
+      return;
+    }
+    if (node.tag === "Img") {
+      const value = props.find((a) => a.name === "value");
+      const size = props.find((a) => a.name === "size");
+      const box = props.find((a) => a.name === "box");
+      if (value === undefined || size === undefined) fail(`<Img> takes value and size`, node.at, this.src);
+      if (node.children.length > 0) fail(`<Img> has no children`, node.at, this.src);
+      const style_source =
+        style !== undefined && typeof style.value !== "string" && "style" in style.value
+          ? lower_style(style.value.style, this.src, style.at)
+          : "Ui.blank()";
+      const attr = (a: Attr): string => (typeof a.value === "string" ? JSON.stringify(a.value) : "expr" in a.value ? this.expr(a.value.expr) : "");
+      this.put(`Ui.Img{${style_source}, ${this.expr(id)}, `, node.at);
+      this.put(attr(size!), size!.at);
+      this.put(", ", node.at);
+      this.put(box === undefined ? attr(size!) : attr(box), (box ?? size!).at);
+      this.put(", ", node.at);
+      this.put(attr(value!), value!.at);
+      this.put("}", node.at);
       return;
     }
     if (UI_TAGS.has(node.tag)) {
@@ -806,6 +826,8 @@ export const lower = (src: string): Out => {
 // the file, in ui.bend, or in the style table — so nothing is inferred.
 const UI_SIGNATURES: Record<string, string> = {
   Rect: "Ui.Rect{style: Style, children: List<El>} : Ui.El",
+  Row: "Ui.Row{style: Style, children: List<El>} : Ui.El",
+  Img: "Ui.Img{style: Style, size: Nat, value: Image} : Ui.El",
   Label: "Ui.Label{content: String, style: Style} : Ui.El",
 };
 

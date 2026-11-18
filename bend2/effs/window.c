@@ -1408,6 +1408,11 @@ static void window_show(Env e, CAMetalLayer* layer, Term image, CGSize size) {
   }
 }
 
+// The frame the display already holds, and the view it holds it in. An app that
+// caches its frame hands the same image back every loop, and a compute pass and
+// a present for pixels that did not change is the whole GPU cost of an idle
+// window: skip it. A new image is a new term while the old one is still in the
+// model, so an address cannot be reused before the swap.
 static Term window_frame(Env e, intptr_t at, Term image) {
   BendView* view = (BendView*)((__bridge NSWindow*)(void*)at).contentView;
   io_sync();
