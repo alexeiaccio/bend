@@ -238,6 +238,8 @@
 // the book incomplete.
 
 import * as fs from "node:fs";
+
+import * as Bendx from "./bendx.ts";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -976,7 +978,12 @@ export async function book_load(book: Book, file: string, ns: string, seen: Map<
   seen.set(real, null);
   const dir   = real.slice(0, real.lastIndexOf("/") + 1);
   const top   = root ?? dir;
-  const text  = fs.readFileSync(real, "utf8");
+  let   text  = fs.readFileSync(real, "utf8");
+  if (real.endsWith(".bendx")) {
+    const lo = Bendx.lower(text);
+    Bendx.register(lo.text, text, lo.line, lo.map);
+    text = lo.text;
+  }
   const lines = text.split("\n");
   const body  = lines.slice();
   const al    : Record<Name, Name> = Object.create(null);
@@ -1002,7 +1009,7 @@ export async function book_load(book: Book, file: string, ns: string, seen: Map<
       await book_load(book, BASE_BEND, "", seen, sp);
       continue;
     }
-    if (!m[1].endsWith(".bend")) {
+    if (!m[1].endsWith(".bend") && !m[1].endsWith(".bendx")) {
       throw Err(book, ctx_nil(), "an import of a .bend file", "'" + m[1] + "'", sp);
     }
     if (m[2] in al) {
@@ -1012,14 +1019,15 @@ export async function book_load(book: Book, file: string, ns: string, seen: Map<
     const nv  = /^([^/]*@[^/]*)\//.exec(m[1]);
     const as  = nv === null ? m[1] : await name_hash(book, nv[1], sp) + m[1].slice(nv[1].length);
     const rel = path.posix.normalize(as);
-    if (!ok(as.replace(/^\.\//, "").slice(0, -5), hub(as))) {
+    // .bendx is six characters, not five: strip whichever this import is.
+    if (!ok(as.replace(/^\.\//, "").slice(0, as.endsWith(".bendx") ? -6 : -5), hub(as))) {
       throw bad();
     }
     const got = await book_file(book, hub(as) ? BEND_LIB + "/" + rel : path.posix.resolve(dir, rel), sp);
     const lib = fs.existsSync(BEND_LIB) ? fs.realpathSync(BEND_LIB) + "/" : "\0";
     const in_lib = got.startsWith(lib);
     const sub = (in_lib ? got.slice(lib.length)
-      : path.posix.relative(top, got)).replace(/\.bend$/, "");
+      : path.posix.relative(top, got)).replace(/\.(bend|bendx)$/, "");
     if ((in_lib && !hub(sub)) || (hub(ns) && !in_lib)) {
       throw Err(book, ctx_nil(), "an import on its side of the hub (a hub file imports only hub files, and a local path stays out of the hub's store)", "'" + m[1] + "'", sp);
     }

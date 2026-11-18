@@ -21,6 +21,7 @@ import * as thr from "node:worker_threads";
 import type { BunPlugin } from "bun";
 
 import * as Bend from "./bend.ts";
+import * as Bendx from "./bendx.ts";
 import * as Comp from "./comp.ts";
 import * as Safe from "./safe.ts";
 
@@ -137,6 +138,38 @@ async function cli(): Promise<void> {
   if (args[0] === "version" && args.length === 1) {
     return cli_say(1, "bend " + VERSION + BUILD + "\n");
   }
+  // The editor asks what a .bendx line lowers to: the frontend answers, the
+  // checker is not consulted, and nothing is run.
+  if (args[0] === "--hover" && args.length === 4) {
+    const file = args[1]!;
+    const src = fs.readFileSync(file, "utf8");
+    // The type comes from the checker, not from the surface: it is the book the
+    // compiler built, asked about one name.
+    let book: Bend.Book | null = null;
+    try {
+      book = await book_read(file);
+    } catch {
+      book = null;
+    }
+    const lookup = (name: string): string | null => {
+      if (book === null) return null;
+      const ctr = book.ctrs[name];
+      if (ctr !== undefined) return `${name} : ${Bend.term_show(Bend.term_lower(ctr.T))}`;
+      const tld = book.tlds[name];
+      if (tld === undefined) return null;
+      if (tld.$ === "Def") return `${name} : ${Bend.term_show(Bend.term_lower(tld.T))}`;
+      return `type ${name} : ${Bend.term_show(Bend.term_lower(tld.T))}`;
+    };
+    const out = Bendx.hover(src, Number(args[2]), Number(args[3]), lookup);
+    if (out === null) return cli_fail("nothing to say about that line");
+    return cli_say(1, out + "\n");
+  }
+  if (args[0] === "--explain" && args.length === 3) {
+    const src = fs.readFileSync(args[1]!, "utf8");
+    const out = Bendx.explain(src, Number(args[2]));
+    if (out === null) return cli_fail("nothing lowers from that line");
+    return cli_say(1, out + "\n");
+  }
   if (args[0] === "update" && args.length === 1) {
     return cli_update();
   }
@@ -164,6 +197,19 @@ async function cli(): Promise<void> {
 }
 
 // cli_guide prints guide/<NAME>.md: the guide, or a named extra.
+// A .bendx diagnostic is raised against the printed text; print it against the
+// source the author wrote, at the same line and column.
+function show_err(err: Parameters<typeof Bend.err_show>[0]): string {
+  const spn = err.spn;
+  // The term the report names: `observed : nope` or `message : … nope …`.
+  const shown = Bend.err_show(err);
+  const hint = /- observed : ([A-Za-z_][A-Za-z0-9_.]*)/.exec(shown)?.[1]
+    ?? /- message  : [^\n]*?([A-Za-z_][A-Za-z0-9_]*)\b/.exec(shown)?.[1];
+  const r = spn === undefined ? null : Bendx.remap(spn, hint);
+  if (spn === undefined || r === null) return Bend.err_show(err);
+  return Bend.err_show({ ...err, spn: { ...spn, file: { ...spn.file, str: r.str }, beg: r.beg, end: r.end } });
+}
+
 function cli_guide(name: string): void {
   const file = path.join(GUIDE, name.toUpperCase() + ".md");
   if (!fs.existsSync(file)) {
@@ -1123,7 +1169,7 @@ function book_err(e: unknown): string {
       + " literal too large to expand)";
   }
   const err = e as Bend.Err;
-  return err?.$ === "Err" ? Bend.err_show(err) : String(e);
+  return err?.$ === "Err" ? show_err(err) : String(e);
 }
 
 // Load
