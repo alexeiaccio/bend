@@ -27,7 +27,7 @@ type Node =
   // item, lowered to a recursive def because a closure cannot capture.
   | { kind: "for"; item: string; index: string; list: string; body: Node; at: number };
 type Attr = { name: string; value: string | { style: StyleCall[] } | { expr: string } | { classes: string[] }; at: number; end: number };
-type StyleCall = { fn: string; value: { nat: number } | { hex: number }; at: number };
+type StyleCall = { fn: string; value: { nat: number } | { hex: number } | { pads: number[] }; at: number };
 type File = { imports: Import[]; types: TypeDecl[]; classes: ClassDecl[]; components: Component[] };
 type Out = { text: string; line: number[]; map: { gen: number; src: number }[] };
 
@@ -297,9 +297,13 @@ class Jsx {
         while (!this.is("}")) {
           const fn = this.take();
           this.take("(");
-          const value = this.take();
+          const args: string[] = [];
+          while (!this.is(")")) {
+            const t = this.take();
+            if (t.text !== ",") args.push(t.text);
+          }
           this.take(")");
-          calls.push(style_call(fn.text, value.text, fn.at, this.src));
+          calls.push(style_call(fn.text, args.join(","), fn.at, this.src));
           if (this.is(",")) this.take(",");
         }
         const close = this.take("}");
@@ -388,17 +392,29 @@ const style_call = (fn: string, raw: string, at: number, src: string): StyleCall
   if (field === undefined) {
     fail(`unknown style function "${fn}" (have: ${STYLE_FIELDS.join(", ")})`, at, src);
   }
-  if (raw.startsWith("#")) {
+  const args = raw.split(",").map((a) => a.trim()).filter((a) => a !== "");
+  // CSS's padding shorthand: one value for every edge, then vertical/horizontal,
+  // then top/horizontal/bottom, then top/right/bottom/left.
+  if (fn === "pad") {
+    if (args.length < 1 || args.length > 4) fail(`"pad" takes 1 to 4 edges, got ${args.length}`, at, src);
+    if (!args.every((a) => /^[0-9]+$/.test(a))) fail(`"pad" takes numbers`, at, src);
+    return { fn, value: { pads: args.map(Number) }, at };
+  }
+  if (args.length !== 1) fail(`"${fn}" takes one value`, at, src);
+  const value = args[0]!;
+  if (value.startsWith("#")) {
     if (STYLE_TAKEN[field] === "nat") fail(`"${fn}" needs a number`, at, src);
-    return { fn, value: { hex: parseInt(raw.slice(1), 16) }, at };
+    if (!/^#[0-9a-fA-F]{6}$/.test(value)) fail(`"${fn}" needs #rrggbb`, at, src);
+    return { fn, value: { hex: parseInt(value.slice(1), 16) }, at };
   }
   if (STYLE_TAKEN[field] === "hex") fail(`"${fn}" needs a colour`, at, src);
-  return { fn, value: { nat: Number(raw) }, at };
+  if (!/^[0-9]+$/.test(value)) fail(`"${fn}" needs a number`, at, src);
+  return { fn, value: { nat: Number(value) }, at };
 };
 
 // A class line is one or more calls, comma or space separated. Anything else on
 // the line is a typo, not a second kind of declaration.
-const CLASS_CALL = /([A-Za-z][A-Za-z0-9]*)\s*\(\s*(#[0-9a-fA-F]{6}|[0-9]+)\s*\)/g;
+const CLASS_CALL = /([A-Za-z][A-Za-z0-9]*)\s*\(\s*([^)]*)\)/g;
 const class_calls = (line: string, at: number, src: string): StyleCall[] => {
   const out: StyleCall[] = [];
   let rest = "";
@@ -417,14 +433,25 @@ const class_calls = (line: string, at: number, src: string): StyleCall[] => {
   return out;
 };
 
+const expand_pad = (p: number[]): [number, number, number, number] => {
+  if (p.length === 1) return [p[0]!, p[0]!, p[0]!, p[0]!];
+  if (p.length === 2) return [p[0]!, p[1]!, p[0]!, p[1]!];
+  if (p.length === 3) return [p[0]!, p[1]!, p[2]!, p[1]!];
+  return [p[0]!, p[1]!, p[2]!, p[3]!];
+};
+
 const lower_style = (calls: StyleCall[], src: string, at: number): string => {
-  const values: Record<StyleField, string> = { fontSize: "0n", color: "0", pad: "0n", gap: "0n", bg: "0" };
+  const values: Record<StyleField, string> = { fontSize: "0n", color: "0", pad: "Ui.Pad{0n, 0n, 0n, 0n}", gap: "0n", bg: "0" };
   for (const call of calls) {
     const field = STYLE_FIELDS.find((f) => f === call.fn);
     if (field === undefined) {
       fail(`unknown style function "${call.fn}" (have: ${STYLE_FIELDS.join(", ")})`, call.at, src);
     }
-    if ("nat" in call.value) {
+    if ("pads" in call.value) {
+      if (call.fn !== "pad") fail(`"${call.fn}" takes one value`, call.at, src);
+      const [top, right, bottom, left] = expand_pad(call.value.pads);
+      values.pad = `Ui.Pad{${top}n, ${right}n, ${bottom}n, ${left}n}`;
+    } else if ("nat" in call.value) {
       if (STYLE_TAKEN[field] === "hex") fail(`"${call.fn}" needs a colour`, call.at, src);
       values[field] = `${call.value.nat}n`;
     } else {
@@ -1025,7 +1052,7 @@ const UI_SIGNATURES: Record<string, string> = {
 const STYLE_SIGNATURES: Record<StyleField, string> = {
   fontSize: "(size: Nat) -> Style",
   color: "(#rrggbb) -> Style",
-  pad: "(n: Nat) -> Style",
+  pad: "(n) | (v, h) | (t, h, b) | (t, r, b, l) -> Style",
   gap: "(n: Nat) -> Style",
   bg: "(#rrggbb) -> Style",
 };
