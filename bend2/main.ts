@@ -166,7 +166,7 @@ async function cli(): Promise<void> {
   }
   if (args[0] === "--explain" && args.length === 3) {
     const src = fs.readFileSync(args[1]!, "utf8");
-    const out = Bendx.explain(src, Number(args[2]));
+    const out = Bendx.explain(src, Number(args[2]), args[1]);
     if (out === null) return cli_fail("nothing lowers from that line");
     return cli_say(1, out + "\n");
   }

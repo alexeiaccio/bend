@@ -980,7 +980,7 @@ export async function book_load(book: Book, file: string, ns: string, seen: Map<
   const top   = root ?? dir;
   let   text  = fs.readFileSync(real, "utf8");
   if (real.endsWith(".bendx")) {
-    const lo = Bendx.lower(text);
+    const lo = Bendx.lower(text, real);
     Bendx.register(lo.text, text, lo.line, lo.map);
     text = lo.text;
   }

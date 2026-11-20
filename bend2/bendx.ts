@@ -16,16 +16,19 @@ import * as path from "node:path";
 type Field = { name: string; type: string };
 type TypeDecl = { name: string; fields: Field[]; ctors: string[]; at: number };
 type Component = { name: string; props: string | null; body: Node; at: number };
-type Import = { path: string; names: string[] | null };
+type Import = { path: string; names: string[] | null; alias: string | null };
+// A class is a named list of atomic style calls: one call, one Style field. It
+// is a compile-time name, never a value, so it lowers to nothing by itself.
+type ClassDecl = { name: string; calls: StyleCall[]; at: number };
 type Node =
   | { kind: "text"; parts: (string | { expr: string; at: number })[]; at: number }
   | { kind: "element"; tag: string; attrs: Attr[]; children: Node[]; at: number }
   // `for (photo, i) in photos { <Thumb photo={photo} /> }`: one element per
   // item, lowered to a recursive def because a closure cannot capture.
   | { kind: "for"; item: string; index: string; list: string; body: Node; at: number };
-type Attr = { name: string; value: string | { style: StyleCall[] } | { expr: string }; at: number; end: number };
+type Attr = { name: string; value: string | { style: StyleCall[] } | { expr: string } | { classes: string[] }; at: number; end: number };
 type StyleCall = { fn: string; value: { nat: number } | { hex: number }; at: number };
-type File = { imports: Import[]; types: TypeDecl[]; components: Component[] };
+type File = { imports: Import[]; types: TypeDecl[]; classes: ClassDecl[]; components: Component[] };
 type Out = { text: string; line: number[]; map: { gen: number; src: number }[] };
 
 const STYLE_FIELDS = ["fontSize", "color", "pad", "gap", "bg"] as const;
@@ -117,10 +120,17 @@ const tokenize = (src: string, base: number): Tok[] => {
 
 class Jsx {
   private at = 0;
-  constructor(private toks: Tok[], private src: string) {}
+  // `end` is where the body's source stops: a text run at the root of a
+  // component has no closing tag to stop it, so the body's end does.
+  constructor(private toks: Tok[], private src: string, private end: number) {}
 
   private peek(): Tok | undefined {
     return this.toks[this.at];
+  }
+  // The token after the next one: `style` needs to look inside `{ … }` before
+  // deciding whether it is a list of calls or one expression.
+  private peek2(): string | undefined {
+    return this.toks[this.at + 1]?.text;
   }
   private take(text?: string): Tok {
     const t = this.toks[this.at];
@@ -169,7 +179,7 @@ class Jsx {
         // "Count: { n }" must keep the space before the brace.
         const start = this.peek()!.at;
         while (!this.done() && !this.is("<") && !this.is("{") && !(stopAtBrace && this.is("}"))) this.take();
-        const end = this.peek()?.at ?? this.src.length;
+        const end = this.peek()?.at ?? this.end;
         out.push({ kind: "text", parts: split_text(this.src.slice(start, end), start), at });
       }
     }
@@ -201,9 +211,12 @@ class Jsx {
     const attrs: Attr[] = [];
     while (!this.is(">") && !this.is("/")) {
       const attr = this.take();
-      if (attr.text === "on") {
-        // on press { Msg.Next{} }: the event name, then the message as written.
+      if (attr.text === "on" && this.peek()?.text !== "=") {
+        // on press { Msg.Next{} }: the event, then the message. It is the
+        // component's `on` prop; a built-in element has no events, only an id.
+        // `on={msg}` is the plain prop, and reads below like any other.
         const event = this.take();
+        if (event.text !== "press") fail(`an event is "on press { Msg }"`, event.at, this.src);
         this.take("{");
         let msg = "";
         let depth = 0;
@@ -216,13 +229,49 @@ class Jsx {
           }
           msg += t.text;
         }
-        attrs.push({ name: event.text, value: { expr: msg }, at: attr.at, end: attr.at });
+        attrs.push({ name: "on", value: { expr: msg }, at: attr.at, end: attr.at });
         continue;
       }
       this.take("=");
       if (this.peek()?.kind === "string") {
         const value = this.take();
         attrs.push({ name: attr.text, value: value.text, at: attr.at, end: value.at + value.text.length + 2 });
+      } else if (this.is("{") && attr.text === "class") {
+        // class={base, danger}: names, not expressions. The compiler resolves
+        // each one; there is no string lookup and no runtime table.
+        this.take("{");
+        const names: string[] = [];
+        while (!this.is("}")) {
+          const name = this.take();
+          if (name.text === ",") continue;
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.text)) {
+            fail(`a class is a name, got "${name.text}"`, name.at, this.src);
+          }
+          names.push(name.text);
+        }
+        const close = this.take("}");
+        attrs.push({ name: "class", value: { classes: names }, at: attr.at, end: close.at + 1 });
+      } else if (this.is("{") && attr.text === "style" && !(STYLE_FIELDS as readonly string[]).includes(this.peek2() ?? "")) {
+        // style={ring_style(selected)}: a runtime Style, not a list of calls.
+        // The compiler cannot see its fields, so it is used whole.
+        this.take("{");
+        const first = this.peek();
+        let depth = 0;
+        let close: Tok | undefined;
+        while (!this.done()) {
+          const t = this.take();
+          if (t.text === "{") depth += 1;
+          if (t.text === "}") {
+            if (depth === 0) {
+              close = t;
+              break;
+            }
+            depth -= 1;
+          }
+        }
+        if (first === undefined || close === undefined) fail(`style={…} is not closed`, attr.at, this.src);
+        const expr = this.src.slice(first.at, close!.at).trim();
+        attrs.push({ name: "style", value: { expr }, at: attr.at, end: close!.at + 1 });
       } else if (this.is("{") && attr.text !== "style") {
         // {0}, {Msg.Next{}}, {Nat.show(photo.id)}: the author's own expression.
         // Every attribute but `style` reads this way, `id` included: an id may
@@ -250,11 +299,7 @@ class Jsx {
           this.take("(");
           const value = this.take();
           this.take(")");
-          calls.push({
-            fn: fn.text,
-            at: fn.at,
-            value: value.kind === "hex" ? { hex: parseInt(value.text.slice(1), 16) } : { nat: Number(value.text) },
-          });
+          calls.push(style_call(fn.text, value.text, fn.at, this.src));
           if (this.is(",")) this.take(",");
         }
         const close = this.take("}");
@@ -318,8 +363,14 @@ const split_text = (text: string, at: number): (string | { expr: string; at: num
 // `photo.id`. A piece that came from `{ ... }` is an expression and may be.
 const lower_text = (node: Node): { text: string; at?: number; sep?: boolean; raw?: boolean }[] => {
   if (node.kind !== "text") throw new BendxError("a text node was expected");
+  // A run is trimmed at its edges, like JSX: the indentation around a tag is
+  // layout, not text. Interior spaces stay: "Hello, " before `{name}` matters.
+  const parts = node.parts.slice();
+  if (typeof parts[0] === "string") parts[0] = (parts[0] as string).replace(/^\s+/, "");
+  const last = parts.length - 1;
+  if (last >= 0 && typeof parts[last] === "string") parts[last] = (parts[last] as string).replace(/\s+$/, "");
   const out: { text: string; at?: number; sep?: boolean; raw?: boolean }[] = [];
-  for (const part of node.parts) {
+  for (const part of parts) {
     const piece = typeof part === "string" ? JSON.stringify(part) : part.expr;
     if (piece === '""') continue;
     if (out.length > 0) out.push({ text: " ++ ", sep: true });
@@ -329,18 +380,55 @@ const lower_text = (node: Node): { text: string; at?: number; sep?: boolean; raw
   return out;
 };
 
+// One style call, checked where it is written: `fontSize(32)` sets the size,
+// `color(#ff0000)` sets the ink. A class body and a `style={…}` expression share
+// this check, so the two spellings cannot drift.
+const style_call = (fn: string, raw: string, at: number, src: string): StyleCall => {
+  const field = STYLE_FIELDS.find((f) => f === fn);
+  if (field === undefined) {
+    fail(`unknown style function "${fn}" (have: ${STYLE_FIELDS.join(", ")})`, at, src);
+  }
+  if (raw.startsWith("#")) {
+    if (STYLE_TAKEN[field] === "nat") fail(`"${fn}" needs a number`, at, src);
+    return { fn, value: { hex: parseInt(raw.slice(1), 16) }, at };
+  }
+  if (STYLE_TAKEN[field] === "hex") fail(`"${fn}" needs a colour`, at, src);
+  return { fn, value: { nat: Number(raw) }, at };
+};
+
+// A class line is one or more calls, comma or space separated. Anything else on
+// the line is a typo, not a second kind of declaration.
+const CLASS_CALL = /([A-Za-z][A-Za-z0-9]*)\s*\(\s*(#[0-9a-fA-F]{6}|[0-9]+)\s*\)/g;
+const class_calls = (line: string, at: number, src: string): StyleCall[] => {
+  const out: StyleCall[] = [];
+  let rest = "";
+  let last = 0;
+  CLASS_CALL.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CLASS_CALL.exec(line)) !== null) {
+    rest += line.slice(last, m.index);
+    last = m.index + m[0].length;
+    out.push(style_call(m[1]!, m[2]!, at + m.index, src));
+  }
+  rest += line.slice(last);
+  if (out.length === 0 || /[^,\s]/.test(rest)) {
+    fail(`a class body is style calls like pad(8), one field each`, at, src);
+  }
+  return out;
+};
+
 const lower_style = (calls: StyleCall[], src: string, at: number): string => {
   const values: Record<StyleField, string> = { fontSize: "0n", color: "0", pad: "0n", gap: "0n", bg: "0" };
   for (const call of calls) {
     const field = STYLE_FIELDS.find((f) => f === call.fn);
     if (field === undefined) {
-      fail(`unknown style function "${call.fn}" (have: ${STYLE_FIELDS.join(", ")})`, at, src);
+      fail(`unknown style function "${call.fn}" (have: ${STYLE_FIELDS.join(", ")})`, call.at, src);
     }
     if ("nat" in call.value) {
-      if (STYLE_TAKEN[field] === "hex") fail(`"${call.fn}" needs a colour`, at, src);
+      if (STYLE_TAKEN[field] === "hex") fail(`"${call.fn}" needs a colour`, call.at, src);
       values[field] = `${call.value.nat}n`;
     } else {
-      if (STYLE_TAKEN[field] === "nat") fail(`"${call.fn}" needs a number`, at, src);
+      if (STYLE_TAKEN[field] === "nat") fail(`"${call.fn}" needs a number`, call.at, src);
       values[field] = String(call.value.hex);
     }
   }
@@ -374,6 +462,8 @@ class Emit {
     // An imported component is called by its module's alias, lower-cased from
     // the file name: `import ./hello.bendx as { Hello }` binds hello.Hello.
     private aliases: Map<string, string>,
+    // Every class this file can name: its own, then the ones its imports bring.
+    private classes: Map<string, ClassDecl>,
   ) {}
 
   put(text: string, at?: number): void {
@@ -398,6 +488,38 @@ class Emit {
     this.put("\n");
   }
 
+  // The element's one complete Style: its classes in order, then its inline
+  // declarations. A class is atomic, so a later call for the same field wins.
+  // A runtime Style is used whole and cannot join a class list: its fields are
+  // not known here, and a runtime cascade is not this language.
+  private style_of(style: Attr | undefined, classAttr: Attr | undefined, at: number): string {
+    const calls: StyleCall[] = [];
+    if (classAttr !== undefined) {
+      if (typeof classAttr.value === "string" || !("classes" in classAttr.value)) {
+        fail(`class={a, b} is a list of class names`, classAttr.at, this.src);
+      }
+      for (const name of classAttr.value.classes) {
+        const decl = this.classes.get(name);
+        if (decl === undefined) {
+          const have = [...this.classes.keys()].join(", ");
+          fail(`unknown class "${name}"${have === "" ? "" : ` (have: ${have})`}`, classAttr.at, this.src);
+        }
+        calls.push(...decl.calls);
+      }
+    }
+    if (style !== undefined) {
+      if (typeof style.value === "string") fail(`style={…} is a style expression`, style.at, this.src);
+      if ("expr" in style.value) {
+        if (classAttr !== undefined) {
+          fail("a runtime style cannot join a class list: the compiler cannot see its fields", style.at, this.src);
+        }
+        return this.expr(style.value.expr);
+      }
+      calls.push(...style.value.style);
+    }
+    return calls.length === 0 ? "Ui.blank()" : lower_style(calls, this.src, at);
+  }
+
   // A call to the generated loop def: every captured prop, then the list.
   private each(node: Node): string {
     if (node.kind !== "for") throw new BendxError("a loop was expected");
@@ -409,12 +531,12 @@ class Emit {
 
   // Children are a list of elements, unless a `for` is among them: then every
   // child is a list of its own and the lists are concatenated.
-  private children(children: Node[], indent: string): void {
+  private children(children: Node[], indent: string, inherited?: string): void {
     if (!children.some((c) => c.kind === "for")) {
       this.put(", [");
       if (children.length > 0) this.newline();
       children.forEach((child, i) => {
-        this.node(child, `${indent}  `);
+        this.node(child, `${indent}  `, inherited);
         if (i + 1 < children.length) this.put(",");
         this.newline();
       });
@@ -430,7 +552,7 @@ class Emit {
         this.put(this.each(child), child.at);
       } else {
         this.put("[", child.at);
-        this.node(child, "");
+        this.node(child, "", inherited);
         this.put("]");
       }
     };
@@ -448,8 +570,10 @@ class Emit {
     fold(0);
   }
 
-  // An element, its attributes, and its children, each fragment mapped.
-  node(node: Node, indent: string): void {
+  // An element, its attributes, and its children, each fragment mapped. A text
+  // node is content of the element that holds it, so it carries that element's
+  // style: `fontSize` and `color` reach the run, and a box's padding does not.
+  node(node: Node, indent: string, inherited?: string): void {
     if (node.kind === "for") {
       fail("a for goes inside an element: it makes a list, not a box", node.at, this.src);
     }
@@ -457,10 +581,11 @@ class Emit {
       this.put(`${indent}Ui.Label{`);
       const run = lower_text(node);
       for (const piece of run) this.put_piece(piece);
-      this.put(', Ui.blank(), ""}');
+      this.put(`, ${inherited ?? "Ui.blank()"}, ""}`);
       return;
     }
     const style = node.attrs.find((a) => a.name === "style");
+    const classAttr = node.attrs.find((a) => a.name === "class");
     const idAttr = node.attrs.find((a) => a.name === "id");
     // An id is a string literal or an expression: `id={Nat.show(i)}` in a loop.
     const id =
@@ -471,7 +596,7 @@ class Emit {
           : "expr" in idAttr.value
             ? idAttr.value.expr
             : '""';
-    const props = node.attrs.filter((a) => a.name !== "style" && a.name !== "id");
+    const props = node.attrs.filter((a) => a.name !== "style" && a.name !== "id" && a.name !== "class");
     if (node.tag === "Label") {
       // A label is content first: the text children joined, then its style.
       if (props.length > 0) fail(`<Label> takes only a style`, node.at, this.src);
@@ -489,10 +614,7 @@ class Emit {
         }
       }
       if (first) this.put('""', node.at);
-      const label_style =
-        style !== undefined && typeof style.value !== "string" && "style" in style.value
-          ? lower_style(style.value.style, this.src, style.at)
-          : "Ui.blank()";
+      const label_style = this.style_of(style, classAttr, node.at);
       this.put(`, ${label_style}, ${this.expr(id)}}`, node.at);
       return;
     }
@@ -502,10 +624,7 @@ class Emit {
       const box = props.find((a) => a.name === "box");
       if (value === undefined || size === undefined) fail(`<Img> takes value and size`, node.at, this.src);
       if (node.children.length > 0) fail(`<Img> has no children`, node.at, this.src);
-      const style_source =
-        style !== undefined && typeof style.value !== "string" && "style" in style.value
-          ? lower_style(style.value.style, this.src, style.at)
-          : "Ui.blank()";
+      const style_source = this.style_of(style, classAttr, node.at);
       const attr = (a: Attr): string => (typeof a.value === "string" ? JSON.stringify(a.value) : "expr" in a.value ? this.expr(a.value.expr) : "");
       this.put(`Ui.Img{${style_source}, ${this.expr(id)}, `, node.at);
       this.put(attr(size!), size!.at);
@@ -517,24 +636,23 @@ class Emit {
       return;
     }
     if (UI_TAGS.has(node.tag)) {
-      if (props.length > 0) fail(`<${node.tag}> takes only a style`, node.at, this.src);
+      if (props.length > 0) fail(`<${node.tag}> takes style, class and id; an event goes to a component`, node.at, this.src);
       this.put(`${indent}Ui.${node.tag}{`);
-      const style_source =
-        style !== undefined && typeof style.value !== "string" && "style" in style.value
-          ? lower_style(style.value.style, this.src, style.at)
-          : "Ui.blank()";
+      const style_source = this.style_of(style, classAttr, node.at);
       this.put(style_source, style?.at ?? node.at);
       this.put(`, ${this.expr(id)}`);
       if (node.children.length === 0) {
         this.put(", []}");
         return;
       }
-      this.children(node.children, indent);
+      this.children(node.children, indent, style_source);
       this.put("}");
       return;
     }
     // A local component names its own props record; an imported one follows the
     // convention Props in its module.
+    if (classAttr !== undefined) fail(`a class is for an element; a component takes a Style prop`, classAttr.at, this.src);
+    if (node.children.length > 0) fail(`<${node.tag}> takes props, not children`, node.children[0]!.at, this.src);
     const isLocal = this.local.has(node.tag);
     const mod = this.aliases.get(node.tag) ?? node.tag;
     const call = isLocal ? node.tag : `${mod}.${node.tag}`;
@@ -545,28 +663,27 @@ class Emit {
       if (i > 0) this.put(", ");
       if (typeof a.value === "string") this.put(JSON.stringify(a.value), a.at);
       else if ("expr" in a.value) this.put(this.expr(a.value.expr), a.at);
-      else this.put(lower_style(a.value.style, this.src, a.at), a.at);
+      else if ("style" in a.value) this.put(lower_style(a.value.style, this.src, a.at), a.at);
+      else fail(`class={…} is for elements`, a.at, this.src);
     });
-    if (node.children.length > 0) {
-      this.children(node.children, indent);
-    }
     this.put("})");
   }
 }
 
 const parse_file = (src: string): File => {
-  const file: File = { imports: [], types: [], components: [] };
+  const file: File = { imports: [], types: [], classes: [], components: [] };
   const lines = src.split("\n");
   // An import line is blanked in place, never removed: every offset below must
   // still be an offset into the file the author wrote.
   const body_lines = lines.slice();
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    const imp = line.match(/^\s*import\s+"?([^"\s]+)"?(?:\s+as\s+\{\s*([^}]*)\}\s*)?$/);
+    const imp = line.match(/^\s*import\s+"?([^"\s]+)"?(?:\s+as\s+(?:\{\s*([^}]*)\}\s*|([A-Za-z_][A-Za-z0-9_]*)))?$/);
     if (imp === null) continue;
     file.imports.push({
       path: imp[1]!,
       names: imp[2] ? imp[2].split(",").map((s) => s.trim()).filter(Boolean) : null,
+      alias: imp[3] ?? null,
     });
     body_lines[i] = " ".repeat(line.length);
   }
@@ -582,6 +699,28 @@ const parse_file = (src: string): File => {
   while (true) {
     skip();
     if (i >= body.length) break;
+    if (body.startsWith("class", i)) {
+      const at = i;
+      const head = body.slice(i).match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/);
+      if (!head) fail(`a class is "class Name { fontSize(12) ... }"`, at, src);
+      const decl: ClassDecl = { name: head![1]!, calls: [], at };
+      const open = i + head![0].length;
+      const close = body.indexOf("}", open);
+      if (close < 0) fail("a class is not closed", at, src);
+      const inner = body.slice(open, close);
+      let line_at = open;
+      for (const line of inner.split("\n")) {
+        const code = line.replace(/\/\/.*$/, "");
+        if (code.trim()) decl.calls.push(...class_calls(code, line_at, src));
+        line_at += line.length + 1;
+      }
+      if (file.classes.some((c) => c.name === decl.name)) {
+        fail(`class ${decl.name} is declared twice`, at, src);
+      }
+      file.classes.push(decl);
+      i = close + 1;
+      continue;
+    }
     if (body.startsWith("type", i)) {
       const at = i;
       const head = body.slice(i).match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+is\s+Data\s*\{\s*\n/);
@@ -628,7 +767,7 @@ const parse_file = (src: string): File => {
       }
       if (depth !== 0) fail(`component ${name} is not closed`, at, src);
       const inner = body.slice(open, close - 1);
-      const nodes = new Jsx(tokenize(inner, open), src).nodes();
+      const nodes = new Jsx(tokenize(inner, open), src, open + inner.length).nodes();
       if (nodes.length !== 1) fail(`component ${name} must have exactly one root element`, at, src);
       let props: string | null = null;
       const destructured = params.match(/^\{\s*([^}]*)\s*\}\s*:\s*([A-Za-z_][A-Za-z0-9_]*)$/);
@@ -672,26 +811,76 @@ const collect_loops = (node: Node, out: Node[], src: string): void => {
 
 // A list field is `List<&2, X>` in Bend: the element is read more than once when
 // the list is walked, so the quantity is part of the type. The surface says
-// `List<X>` and the frontend adds it.
+// `List<X>` and the frontend adds it. `Style` is the surface's name for the one
+// record a runtime style is: `Ui.Style`, the type `ui.bend` declares.
 const lower_type = (type: string): string => {
+  if (type === "Style") return "Ui.Style";
   const m = /^List<(.+)>$/.exec(type);
   if (m === null) return type;
-  return m[1]!.startsWith("&") ? type : `List<&2, ${m[1]!}>`;
+  return m[1]!.startsWith("&") ? type : `List<&2, ${lower_type(m[1]!)}>`;
 };
 
 // The element type of a list, `&2` or not.
 const list_element = (type: string): string | null =>
   /^List<(?:&[0-9]+, )?(.+)>$/.exec(type)?.[1] ?? null;
 
-export const lower = (src: string): Out => {
-  const file = parse_file(src);
-  const local = new Set(file.components.map((c) => c.name));
-  const propsOf = new Map(file.components.map((c) => [c.name, c.props ?? ""] as [string, string]));
-  const aliases = new Map<string, string>();
-  for (const imp of file.imports) {
-    for (const name of imp.names ?? []) aliases.set(name, path.basename(imp.path, ".bendx"));
+// A class crosses a module boundary by being read, not by being imported at
+// runtime: the compiler folds the declarations at the use. The cache keeps one
+// read per file inside a lowering; a cycle is a build error.
+const classes_of = (
+  file: string,
+  cache: Map<string, Map<string, ClassDecl>>,
+  stack: Set<string>,
+): Map<string, ClassDecl> => {
+  const real = fs.realpathSync(file);
+  const cached = cache.get(real);
+  if (cached !== undefined) return cached;
+  if (stack.has(real)) throw new BendxError("an import cycle through " + file);
+  stack.add(real);
+  const src = fs.readFileSync(real, "utf8");
+  const parsed = parse_file(src);
+  const out = new Map<string, ClassDecl>();
+  for (const c of parsed.classes) out.set(c.name, c);
+  for (const imp of parsed.imports) {
+    if (!imp.path.endsWith(".bendx")) continue;
+    const nested = classes_of(path.resolve(path.dirname(real), imp.path), cache, stack);
+    for (const [name, decl] of nested) {
+      if (imp.names !== null && !imp.names.includes(name)) continue;
+      if (!out.has(name)) out.set(name, decl);
+    }
   }
-  const emit = new Emit(local, src, propsOf, aliases);
+  stack.delete(real);
+  cache.set(real, out);
+  return out;
+};
+
+export const lower = (src: string, file?: string): Out => {
+  const file_ast = parse_file(src);
+  const local = new Set(file_ast.components.map((c) => c.name));
+  const propsOf = new Map(file_ast.components.map((c) => [c.name, c.props ?? ""] as [string, string]));
+  const aliases = new Map<string, string>();
+  const alias_of = (imp: Import): string =>
+    imp.alias ?? path.basename(imp.path, imp.path.endsWith(".bendx") ? ".bendx" : ".bend");
+  for (const imp of file_ast.imports) {
+    for (const name of imp.names ?? []) aliases.set(name, alias_of(imp));
+  }
+  // This file's classes first, then the ones its imports name. A class is a
+  // compile-time name, so the map is all the runtime never sees.
+  const classes = new Map<string, ClassDecl>();
+  for (const c of file_ast.classes) classes.set(c.name, c);
+  if (file !== undefined) {
+    const cache = new Map<string, Map<string, ClassDecl>>();
+    for (const imp of file_ast.imports) {
+      if (!imp.path.endsWith(".bendx")) continue;
+      const nested = classes_of(path.resolve(path.dirname(file), imp.path), cache, new Set());
+      for (const [name, decl] of nested) {
+        if (imp.names !== null && !imp.names.includes(name)) continue;
+        if (classes.has(name)) throw new BendxError(`class ${name} is declared twice`);
+        classes.set(name, decl);
+      }
+    }
+  }
+  const emit = new Emit(local, src, propsOf, aliases, classes);
   const line = (text: string, at?: number) => {
     emit.put(text, at);
     emit.newline();
@@ -744,17 +933,19 @@ export const lower = (src: string): Out => {
   emit.newline();
   line("import Base", 0);
   line(`import ${UI_IMPORT} as Ui`, 0);
-  for (const imp of file.imports) {
-    if (!imp.path.endsWith(".bendx")) fail(`an import is a .bendx module, got ${imp.path}`, 0, src);
-    if (imp.names && imp.names.every((n) => (STYLE_FIELDS as readonly string[]).includes(n))) continue;
+  for (const imp of file_ast.imports) {
+    if (!imp.path.endsWith(".bendx") && !imp.path.endsWith(".bend")) {
+      fail(`an import is a .bendx or .bend module, got ${imp.path}`, 0, src);
+    }
+    if (imp.names && imp.names.every((n) => (STYLE_FIELDS as readonly string[]).includes(n) || classes.has(n))) continue;
     // The import keeps .bendx: the loader lowers it in memory too, so no .bend
-    // file is ever written beside the source.
+    // file is ever written beside the source. A .bend module is imported as is.
     // The alias is the module's own name: `import ./counter.bendx as { Counter }`
     // binds counter.Counter, and `Msg` is reached as counter.Msg.
-    line(`import ${imp.path} as ${path.basename(imp.path, ".bendx")}`, 0);
+    line(`import ${imp.path} as ${alias_of(imp)}`, 0);
   }
   emit.newline();
-  for (const type of file.types) {
+  for (const type of file_ast.types) {
     if (type.fields.length === 0 && type.ctors.length === 0) continue;
     line(`type ${type.name} is Data:`, type.at);
     for (const ctor of type.ctors) line(`  ${ctor}{}`, type.at);
@@ -766,7 +957,7 @@ export const lower = (src: string): Out => {
   // A field is a def: the surface reads `photo.id`, Bend has no field access,
   // and this is the one place the two meet. Every type gets its fields as
   // accessors, so an imported .bendx module's types have them too.
-  for (const type of file.types) {
+  for (const type of file_ast.types) {
     for (const f of type.fields) {
       line(`def ${type.name}.${f.name}(+v: ${type.name}) -> ${lower_type(f.type)}:`, type.at);
       line(`  match v:`, type.at);
@@ -776,8 +967,8 @@ export const lower = (src: string): Out => {
     }
   }
 
-  for (const c of file.components) {
-    const props = c.props === null ? null : file.types.find((t) => t.name === c.props)!;
+  for (const c of file_ast.components) {
+    const props = c.props === null ? null : file_ast.types.find((t) => t.name === c.props)!;
     const loops: Node[] = [];
     collect_loops(c.body, loops, src);
     if (loops.length > 0 && props === null) {
@@ -885,7 +1076,14 @@ const targets = (file: File, src: string, local: Set<string>): Target[] => {
       UI_SIGNATURES[node.tag] ?? `${node.tag}(${local.has(node.tag) ? "" : `${node.tag}.`}Props) -> Ui.El`;
     out.push({ at: node.at + 1, len: node.tag.length, md: `**<${node.tag}>** \`${signature}\``, lowering: true });
     for (const attr of node.attrs) {
-      const type = typeof attr.value === "string" ? "String" : "style" in attr.value ? "Style" : "?";
+      const type =
+        typeof attr.value === "string"
+          ? "String"
+          : "style" in attr.value
+            ? "Style"
+            : "classes" in attr.value
+              ? "Class list"
+              : "?";
       out.push({ at: attr.at, len: attr.end - attr.at, md: `**${attr.name}** \`${attr.name}: ${type}\``, lowering: false });
       if (typeof attr.value !== "string" && "style" in attr.value) {
         for (const call of attr.value.style) {
@@ -901,6 +1099,14 @@ const targets = (file: File, src: string, local: Set<string>): Target[] => {
     for (const child of node.children) walk(child);
   };
   for (const c of file.components) walk(c.body);
+  for (const c of file.classes) {
+    out.push({
+      at: c.at + "class ".length,
+      len: c.name.length,
+      md: `**${c.name}** — a class: ${c.calls.map((x) => `${x.fn}(…)`).join(", ") || "empty"}`,
+      lowering: false,
+    });
+  }
   for (const type of file.types) {
     out.push({
       at: type.at + "type ".length,
@@ -977,10 +1183,10 @@ export const hover = (
 // What a line lowers to: the honest answer to "what is this?". The frontend
 // knows the element, its attributes and the lowering; it does not know an
 // inferred type, and does not pretend to.
-export const explain = (src: string, line: number): string | null => {
+export const explain = (src: string, line: number, file?: string): string | null => {
   let out: Out;
   try {
-    out = lower(src);
+    out = lower(src, file);
   } catch {
     return null;
   }
